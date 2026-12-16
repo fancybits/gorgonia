@@ -609,3 +609,35 @@ func TestSoftplus(t *testing.T) {
 	assert.True(floatsEqual32(correctDF32s, xG.Data().([]float32)))
 	assert.True(floatsEqual32(correctDF32s, aG.Data().([]float32)))
 }
+
+func TestSign_integers(t *testing.T) {
+	for _, tc := range []struct{ in, want interface{} }{
+		{[]int64{-7, 0, 9}, []int64{-1, 0, 1}},
+		{[]int32{-7, 0, 9}, []int32{-1, 0, 1}},
+	} {
+		g := NewGraph()
+		x := NodeFromAny(g, tensor.New(tensor.WithShape(3), tensor.WithBacking(tc.in)))
+		y, err := Sign(x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := NewTapeMachine(g)
+		if err := m.RunAll(); err != nil {
+			t.Fatal(err)
+		}
+		assert.Equal(t, tc.want, y.Value().Data())
+		m.Close()
+	}
+}
+
+// There is no kernel for these, which has to surface when the graph is built:
+// in the VM it would be a panic on a goroutine the caller does not own.
+func TestUnaryOp_unsupportedDtype(t *testing.T) {
+	ints := NodeFromAny(NewGraph(), tensor.New(tensor.WithShape(2), tensor.WithBacking([]int64{1, 2})))
+	_, err := Sqrt(ints)
+	assert.Error(t, err)
+
+	bytes := NodeFromAny(NewGraph(), tensor.New(tensor.WithShape(2), tensor.WithBacking([]uint8{1, 2})))
+	_, err = Abs(bytes)
+	assert.Error(t, err)
+}

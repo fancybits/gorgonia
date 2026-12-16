@@ -132,6 +132,11 @@ func Auto(op func(a, b *Node, leftPattern, rightPattern []byte) (*Node, error), 
 /* UNARY STUFF */
 
 func unaryOpNode(op Op, a *Node) (retVal *Node, err error) {
+	// The VM runs ops on its own goroutine, where a missing kernel would be a
+	// panic the caller cannot recover from.
+	if u, ok := op.(elemUnaryOp); ok && !u.supported() {
+		return nil, errors.Errorf("unary operation is not supported for an operand of type %v", a.t)
+	}
 	stabLogf("Creating node for %v, a: %p %v", op, a, a)
 	enterLogScope()
 	defer leaveLogScope()

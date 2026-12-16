@@ -411,6 +411,11 @@ func newElemUnaryOp(op ʘUnaryOperatorType, a *Node) elemUnaryOp {
 	}
 }
 
+// supported reports whether there is a kernel for the operand's dtype.
+func (op elemUnaryOp) supported() bool {
+	return op.ʘUnaryOperator != nil && op.unaryOpType() < maxʘUnaryOperator
+}
+
 func (op elemUnaryOp) Arity() int { return 1 }
 
 // all pointwise unary operations have this type:
