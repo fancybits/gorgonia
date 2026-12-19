@@ -41,7 +41,12 @@ func (instr *execOp) exec(m *tapeMachine) (err error) {
 
 	// Execute
 	var v Value
+	planned := m.planned(instr)
 	switch {
+	case planned != nil:
+		if v, err = instr.op.(UsePreallocDoer).UsePreallocDo(planned, inputs...); err != nil {
+			return errors.Wrap(err, opDoFail)
+		}
 	case instr.preAllocated:
 		if pd, ok := instr.op.(UsePreallocDoer); ok {
 			p := m.cpumem[instr.writeTo.id]

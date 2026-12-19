@@ -37,6 +37,11 @@ type tapeMachine struct {
 	logFlags     uint16
 	closureQueue []func() error
 
+	reuse        bool    // see WithMemoryReuse
+	keep         Nodes   // the same
+	reuseResults bool    // see WithResultReuse
+	memory       []Value // what planMemory returned
+
 	runFlags uint16 //  spare2: trace(copy values and put into nodes)
 	evalMode bool
 }
@@ -70,6 +75,9 @@ func NewTapeMachine(g *ExprGraph, opts ...VMOpt) *tapeMachine {
 	m.cpumem = make([]Value, m.p.cpulocs)
 	m.gpumem = make([]Value, m.p.gpulocs)
 	m.init()
+	if m.reuse {
+		m.memory = m.planMemory()
+	}
 	for _, n := range m.p.g.AllNodes() {
 		setEngine(n.boundTo, m.Engine)
 
