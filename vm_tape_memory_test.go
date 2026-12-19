@@ -135,3 +135,50 @@ func TestMemoryReuse(t *testing.T) {
 	}
 	require.Greater(t, given, ops, "in each of 3 runs many results should go to memory that is there already")
 }
+
+// mixInPlace is a mixOp that can write its result to its first input.
+type mixInPlace struct{ mixOp }
+
+func (o mixInPlace) UnsafeDo(in ...Value) (Value, error) {
+	return o.mixOp.UsePreallocDo(in[0], in...)
+}
+
+// TestMemoryReuseInPlace has an op that overwrites its input. The compiler only lets
+// one do that for a let statement, so the program is edited.
+func TestMemoryReuseInPlace(t *testing.T) {
+	var given int
+	g := NewGraph()
+	x := NewMatrix(g, tensor.Float32, WithShape(4, 6), WithName("x"), WithInit(RangedFrom(0)))
+	a := Must(ApplyOp(mixOp{by: 1, given: &given}, x, x))
+	b := Must(ApplyOp(mixInPlace{mixOp{by: 2, given: &given}}, a, x))
+	c := Must(ApplyOp(mixOp{by: 3, given: &given}, x, x)) // must not go to the memory of a
+	d := Must(ApplyOp(mixOp{by: 4, given: &given}, c, x))
+	e := Must(ApplyOp(mixOp{by: 5, given: &given}, b, d))
+
+	m := NewTapeMachine(g, WithMemoryReuse(e))
+	from, to := m.locMap[b], m.locMap[a]
+	for _, instr := range m.p.instructions {
+		op, ok := instr.(*execOp)
+		if !ok {
+			continue
+		}
+		if op.id == b.ID() {
+			op.writeTo, op.useUnsafe = to, true
+		}
+		for i, r := range op.readFrom {
+			if r == from {
+				op.readFrom[i] = to
+			}
+		}
+	}
+	m.locMap[b] = to
+	m.memory = m.planMemory()
+
+	check := memoryChecker{}
+	require.NoError(t, check.run(m))
+	for i, v := range x.Value().Data().([]float32) {
+		vb := (v/2+v/4+1)/2 + v/4 + 2
+		vd := (v/2+v/4+3)/2 + v/4 + 4
+		require.Equal(t, vb/2+vd/4+5, e.Value().Data().([]float32)[i])
+	}
+}
