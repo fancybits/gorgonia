@@ -511,6 +511,24 @@ func (op elemUnaryOp) UnsafeDo(inputs ...Value) (Value, error) {
 	return op.do(inputs[0], tensor.UseUnsafe())
 }
 
+func (op elemUnaryOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return nil, err
+	}
+	reuse, ok := prealloc.(*tensor.Dense)
+	in, ok2 := inputs[0].(*tensor.Dense)
+	if !ok || !ok2 || reuse.Dtype() != in.Dtype() || !reuse.Shape().Eq(in.Shape()) ||
+		in.RequiresIterator() || !in.DataOrder().IsRowMajor() {
+		return op.do(inputs[0])
+	}
+
+	// tensor.WithReuse can't be used: Map would apply the function to whatever is in reuse, instead of to the input.
+	if err := tensor.Copy(reuse, in); err != nil {
+		return nil, err
+	}
+	return op.do(reuse, tensor.UseUnsafe())
+}
+
 // fulfils UnaryOp interface
 
 func (op elemUnaryOp) isUnary() bool { return true }
@@ -534,6 +552,12 @@ func (op elemUnaryOp) do(a Value, opts ...tensor.FuncOpt) (retVal Value, err err
 			f := float64(*vs)
 			opFn := op.ʘUnaryOperator.(*sf64UnaryOperator)
 			retVal, _ = anyToScalar((*opFn)(f))
+		case tensor.Int64:
+			opFn := op.ʘUnaryOperator.(*si64UnaryOperator)
+			retVal = NewI64((*opFn)(int64(*v.(*I64))))
+		case tensor.Int32:
+			opFn := op.ʘUnaryOperator.(*si32UnaryOperator)
+			retVal = NewI32((*opFn)(int32(*v.(*I32))))
 		default:
 			return nil, errors.Errorf(nyiFail, "elemUnaryOp.do", vt)
 		}

@@ -8,14 +8,10 @@ import (
 	"gorgonia.org/tensor"
 )
 
-// These tests cover scalarBinOp.Do() being handed 0-d (scalar-shaped)
-// *tensor.Dense values instead of boxed Scalar values (*F64, *F32, ...).
-//
-// NodeFromAny on a 0-d tensor.Tensor produces a *Node whose static type is
-// a scalar tensor.Dtype (see NodeFromAny/NewTensor with dims==0), which
-// causes newEBOByType to select scalarBinOp - but the runtime Value
-// attached to the node remains the original *tensor.Dense, unboxed. This
-// mirrors how onnx-go's gorgonnx backend feeds 0-d tensors into Lt/Gt.
+// A node made from a *tensor.Dense without dimensions has a scalar type, so
+// operations on it use scalarBinOp, but its value is still the *tensor.Dense
+// and not a boxed Scalar like *F64.
+
 func denseScalar(t *testing.T, dt tensor.Dtype, backing interface{}) tensor.Tensor {
 	t.Helper()
 	return tensor.New(tensor.Of(dt), tensor.WithShape(), tensor.WithBacking(backing))
@@ -48,12 +44,8 @@ func runScalarBinOp(t *testing.T, op ʘBinaryOperatorType, retSame bool, a, b te
 	return ret.Value()
 }
 
-// asDenseScalar asserts got is a 0-d *tensor.Dense and returns its
-// ScalarValue(). scalarBinOp.Do keeps Dense values Dense: when either
-// input arrived as a 0-d *tensor.Dense, the result is re-boxed as a 0-d
-// *tensor.Dense too (rather than a boxed Scalar), so downstream consumers
-// that only handle *tensor.Dense (like onnx-go's gorgonnx ops) keep working
-// on comparison/arithmetic results the same way they do on their inputs.
+// asDenseScalar checks that got is a *tensor.Dense without dimensions, and
+// returns the value in it.
 func asDenseScalar(t *testing.T, got Value) interface{} {
 	t.Helper()
 	d, ok := got.(*tensor.Dense)
@@ -120,10 +112,7 @@ func TestScalarBinOp_DenseAdd_Int32(t *testing.T) {
 	assert.Equal(t, int32(7), asDenseScalar(t, got))
 }
 
-// TestScalarBinOp_DenseLt_RetSame covers the retSame=true path for a
-// comparison op fed 0-d *tensor.Dense operands: the boolean result must be
-// converted back to the operand dtype (1.0/0.0) and, since the inputs were
-// Dense, re-boxed as a 0-d Dense rather than left as a boxed *F32.
+// With retSame, a comparison gives 1 or 0 in the dtype of its operands.
 func TestScalarBinOp_DenseLt_RetSame(t *testing.T) {
 	a := denseScalar(t, tensor.Float32, []float32{1})
 	b := denseScalar(t, tensor.Float32, []float32{2})
@@ -138,13 +127,7 @@ func TestScalarBinOp_DenseLt_RetSame(t *testing.T) {
 	assert.Equal(t, float32(0.0), asDenseScalar(t, got))
 }
 
-// TestScalarBinOp_DenseUint32_CleanError covers a 0-d Dense of a dtype
-// scalarBinOp.Do's type switch doesn't handle (uint32 is not among
-// float64/float32/int/int32/int64/byte/bool). denseToScalar must not
-// attempt to box it (anyToScalar would panic on an unhandled type); it
-// should fall through unnormalized so the existing "Unhandled Scalar Type"
-// error path fires cleanly, exactly as it did before any Dense normalization
-// existed - not a panic escaping the VM.
+// scalarBinOp doesn't handle uint32, which has to be an error and not a panic.
 func TestScalarBinOp_DenseUint32_CleanError(t *testing.T) {
 	a := denseScalar(t, tensor.Uint32, []uint32{1})
 	b := denseScalar(t, tensor.Uint32, []uint32{2})
@@ -166,9 +149,6 @@ func TestScalarBinOp_DenseUint32_CleanError(t *testing.T) {
 	assert.Contains(t, err.Error(), "Unhandled Scalar Type")
 }
 
-// TestScalarBinOp_BoxedInBoxedOut confirms pure-gorgonia callers (both
-// operands already boxed Scalars, e.g. *F32/*B - never *tensor.Dense) see
-// zero behavior change: the result stays a boxed Scalar, not a Dense.
 func TestScalarBinOp_BoxedInBoxedOut(t *testing.T) {
 	g := NewGraph()
 	na := NodeFromAny(g, NewF32(1), WithName("a"))
@@ -184,4 +164,70 @@ func TestScalarBinOp_BoxedInBoxedOut(t *testing.T) {
 	bv, ok := ret.Value().(*B)
 	require.True(t, ok, "expected *B (boxed Scalar), got %T", ret.Value())
 	assert.True(t, bool(*bv))
+}
+
+func TestScalarBinOp_DenseIntDivByZero(t *testing.T) {
+	a := denseScalar(t, tensor.Int32, []int32{5})
+	b := denseScalar(t, tensor.Int32, []int32{0})
+
+	g := NewGraph()
+	na := NodeFromAny(g, a, WithName("a"))
+	nb := NodeFromAny(g, b, WithName("b"))
+	_, err := Div(na, nb)
+	require.NoError(t, err)
+
+	m := NewTapeMachine(g)
+	defer m.Close()
+	assert.NotPanics(t, func() {
+		err = m.RunAll()
+	})
+	require.Error(t, err)
+}
+
+// The gradient of a *tensor.Dense without dimensions is a Scalar, which the solvers have to handle. Such a weight trains like a vector of one.
+func TestScalarBinOp_DenseWeight(t *testing.T) {
+	train := func(solver Solver, dt tensor.Dtype, shape ...int) (weights []float64) {
+		g := NewGraph()
+		w := NodeFromAny(g, tensor.New(tensor.WithShape(shape...), tensor.WithBacking(tensor.Range(dt, 2, 3))), WithName("w"))
+		cost := Must(Add(Must(HadamardProd(w, w)), w))
+		if len(shape) > 0 {
+			cost = Must(Sum(cost))
+		}
+		_, err := Grad(cost, w)
+		require.NoError(t, err)
+		m := NewTapeMachine(g, BindDualValues(w))
+		defer m.Close()
+		for i := 0; i < 3; i++ {
+			require.NoError(t, m.RunAll())
+			grad, err := w.Grad()
+			require.NoError(t, err)
+			value := floatsOf(t, w.Value())[0]
+			require.InDelta(t, 2*value+1, floatsOf(t, grad)[0], 1e-5) // not on top of the one before
+			require.NoError(t, solver.Step(NodesToValueGrads(Nodes{w})))
+			require.Equal(t, len(shape), w.Value().Shape().Dims())
+			weights = append(weights, floatsOf(t, w.Value())...)
+			m.Reset()
+		}
+		return weights
+	}
+	for name, newSolver := range map[string]func() Solver{
+		"vanilla":  func() Solver { return NewVanillaSolver() },
+		"clipped":  func() Solver { return NewVanillaSolver(WithClip(1), WithL2Reg(0.1), WithL1Reg(0.1)) },
+		"momentum": func() Solver { return NewMomentum() },
+		"rmsprop":  func() Solver { return NewRMSPropSolver() },
+		"adagrad":  func() Solver { return NewAdaGradSolver() },
+		"adam":     func() Solver { return NewAdamSolver() },
+		"barzilai": func() Solver { return NewBarzilaiBorweinSolver() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, dt := range []tensor.Dtype{Float64, Float32} {
+				if name == "barzilai" && dt == Float32 {
+					continue // that solver doesn't support any weights of the type
+				}
+				dense := train(newSolver(), dt)
+				require.InDeltaSlice(t, train(newSolver(), dt, 1), dense, 1e-6)
+				require.NotEqual(t, dense[0], dense[2])
+			}
+		})
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
+	"math"
 	"sort"
 
 	"github.com/chewxy/hm"
@@ -23,7 +24,8 @@ type atOp struct {
 func (op atOp) Arity() int { return 1 }
 
 // atOp has this type
-//		op :: Tensor a → a
+//
+//	op :: Tensor a → a
 func (op atOp) Type() hm.Type {
 	a := hm.TypeVariable('a')
 	tt := makeTensorType(op.d, a)
@@ -75,7 +77,8 @@ type sizeOp struct {
 func (op sizeOp) Arity() int { return 1 }
 
 // sizeOp is a function with this type:
-//		sizeOp :: Tensor d a → a
+//
+//	sizeOp :: Tensor d a → a
 func (op sizeOp) Type() hm.Type {
 	a := hm.TypeVariable('a')
 
@@ -137,6 +140,9 @@ func (op sizeOp) Do(inputs ...Value) (retVal Value, err error) {
 		case tensor.Int32:
 			retVal = NewI32(int32(size))
 		case tensor.Uint8:
+			if size > math.MaxUint8 {
+				return nil, errors.Errorf("Size %d of axis %d does not fit in a %v", size, op.axis, t.Dtype())
+			}
 			retVal = NewU8(uint8(size))
 		case tensor.Bool:
 			// bools are special - see the Scalar case above
@@ -199,8 +205,10 @@ func repeatedApply(along []int, children Nodes) (retVal *Node, err error) {
 func (op repeatOp) Arity() int { return 2 }
 
 // repeat is defined as one of the following:
-//		repeat :: Tensor-n a → a → Tensor-n a
-//		repeat :: a → Vector a
+//
+//	repeat :: Tensor-n a → a → Tensor-n a
+//	repeat :: a → Vector a
+//
 // The end result must have the same dimensions as the input
 func (op repeatOp) Type() hm.Type {
 
@@ -437,10 +445,10 @@ func (op repeatOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal Value,
 	switch iv := inputs[0].(type) {
 	case Scalar:
 		s := iv.Data()
-		pt.Memset(s)
-		retVal = pt
-		return
-		t = tensor.New(tensor.FromScalar(s))
+		if err = pt.Memset(s); err != nil {
+			return nil, errors.Wrapf(err, "Failed to repeat scalar %v", iv.Dtype())
+		}
+		return pt, nil
 	case tensor.Tensor:
 		if iv.Shape().IsScalarEquiv() {
 			dense, ok := iv.(*tensor.Dense)
@@ -489,8 +497,9 @@ func newSliceOp(s tensor.Slice, along, d int) *sliceOp {
 func (op *sliceOp) Arity() int { return 1 }
 
 // slicing a tensor value T[:] has type
-// 		slice :: Tensor a → Tensor a
-// 		slice :: Tensor a → a
+//
+//	slice :: Tensor a → Tensor a
+//	slice :: Tensor a → a
 //
 // The latter is in the case where the resulting dimensions is 0, returning a scalar
 func (op *sliceOp) Type() hm.Type {
@@ -522,9 +531,17 @@ func (op *sliceOp) InferShape(inputs ...DimSizer) (s tensor.Shape, err error) {
 	slices := make([]tensor.Slice, op.along+1)
 	slices[op.along] = op.Slice
 
-	return input.S(slices...)
+	if s, err = input.S(slices...); err != nil || !s.IsScalar() || op.d == 1 {
+		return s, err
+	}
 
-	// return input.S(op.Slice)
+	// A single element is a scalar to the tensor package, but by the type of this op it's a tensor
+	s = input.Clone()
+	if op.Slice != nil && op.End()-op.Start() == 1 {
+		return append(s[:op.along], s[op.along+1:]...), nil
+	}
+	s[op.along] = 1
+	return s, nil
 }
 
 func (op *sliceOp) DiffWRT(i int) []bool {
@@ -591,7 +608,19 @@ func (op *sliceOp) Do(inputs ...Value) (retVal Value, err error) {
 			return nil, errors.Wrapf(err, sliceFail, slices)
 		}
 		if v.IsScalar() {
-			retVal, _ = anyToScalar(v.ScalarValue())
+			if op.d == 1 {
+				retVal, _ = anyToScalar(v.ScalarValue())
+			} else {
+				var shp tensor.Shape
+				if shp, err = op.InferShape(T.Shape()); err != nil {
+					return nil, err
+				}
+				out := tensor.New(tensor.Of(T.Dtype()), tensor.WithShape(shp...), tensor.WithEngine(T.Engine()))
+				if err = out.Memset(v.ScalarValue()); err != nil {
+					return nil, errors.Wrapf(err, doFail, op)
+				}
+				retVal = out
+			}
 		} else {
 			retVal = v.(tensor.View).Materialize()
 		}
@@ -601,6 +630,49 @@ func (op *sliceOp) Do(inputs ...Value) (retVal Value, err error) {
 		return nil, errors.Errorf(nyiFail, "sliceOp.Do()", t)
 	}
 	return
+}
+
+// UsePreallocDo copies the slice to the memory that the VM allocates because of CallsExtern
+func (op *sliceOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return nil, err
+	}
+	in, ok := inputs[0].(*tensor.Dense)
+	out, isDense := prealloc.(*tensor.Dense)
+	if !ok || !isDense || in.Dtype() != out.Dtype() || out.RequiresIterator() || in.IsMasked() {
+		return op.Do(inputs...)
+	}
+	slices := make([]tensor.Slice, in.Dims())
+	if !op.all() {
+		slices[op.along] = op
+	}
+	v, err := in.Slice(slices...)
+	if err != nil {
+		return nil, errors.Wrapf(err, sliceFail, slices)
+	}
+	if v.IsScalar() {
+		if op.d == 1 {
+			return op.Do(inputs...)
+		}
+		shp, err := op.InferShape(in.Shape())
+		if err != nil {
+			return nil, err
+		}
+		if !shp.Eq(out.Shape()) {
+			return op.Do(inputs...)
+		}
+		if err = out.Memset(v.ScalarValue()); err != nil {
+			return nil, errors.Wrapf(err, doFail, op)
+		}
+		return out, nil
+	}
+	if !v.Shape().Eq(out.Shape()) || !v.DataOrder().HasSameOrder(out.DataOrder()) {
+		return op.Do(inputs...)
+	}
+	if err = tensor.Copy(out, v); err != nil {
+		return nil, errors.Wrapf(err, doFail, op)
+	}
+	return out, nil
 }
 
 func (op *sliceOp) ReturnsPtr() bool     { return true }
@@ -617,15 +689,7 @@ func (op sliceOp) WriteHash(h hash.Hash) {
 		return
 	}
 
-	if err := binary.Write(h, binary.LittleEndian, byte(op.Start())); err != nil {
-		panic(err)
-	}
-	if err := binary.Write(h, binary.LittleEndian, byte(op.End())); err != nil {
-		panic(err)
-	}
-	if err := binary.Write(h, binary.LittleEndian, byte(op.Step())); err != nil {
-		panic(err)
-	}
+	fmt.Fprintf(h, "[%d:%d:%d]", op.Start(), op.End(), op.Step())
 }
 
 func (op sliceOp) Hashcode() uint32 { return simpleHash(op) }
@@ -662,7 +726,8 @@ type sliceIncrOp struct {
 }
 
 // slicing a tensor value T[:] has type
-// 		slice :: Tensor a → b → Tensor a
+//
+//	slice :: Tensor a → b → Tensor a
 //
 // b can be a or Vector a
 func (op sliceIncrOp) Type() hm.Type {
@@ -721,6 +786,25 @@ func (op sliceIncrOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (
 	return
 }
 
+func addSliceIncr(v tensor.Tensor, incr Value) error {
+	switch i := incr.(type) {
+	case Scalar:
+		_, err := tensor.Add(v, i.Data(), tensor.UseUnsafe())
+		return err
+	case *tensor.Dense:
+		// If v is a scalar view (or i is scalar-equiv while v is scalar-equiv),
+		// pass the Go scalar so v stays the left operand and is updated in-place.
+		if i.Shape().IsScalarEquiv() && (v.IsScalar() || i.IsScalar() || v.Shape().IsScalarEquiv()) {
+			_, err := tensor.Add(v, i.Get(0), tensor.UseUnsafe())
+			return err
+		}
+		_, err := tensor.Add(v, i, tensor.UseUnsafe())
+		return err
+	default:
+		return errors.Errorf(nyiTypeFail, "sliceIncrOp", incr)
+	}
+}
+
 func (op sliceIncrOp) Do(inputs ...Value) (retVal Value, err error) {
 	machineLogf("Doing %v", op)
 	enterLogScope()
@@ -746,13 +830,8 @@ func (op sliceIncrOp) Do(inputs ...Value) (retVal Value, err error) {
 		if v, err = grad.Slice(slices...); err != nil {
 			return nil, errors.Wrapf(err, sliceFail, slices)
 		}
-		switch i := incr.(type) {
-		case *F64:
-			tensor.Add(v, i.any(), tensor.UseUnsafe())
-		case *F32:
-			tensor.Add(v, i.any(), tensor.UseUnsafe())
-		case *tensor.Dense:
-			tensor.Add(v, i, tensor.UseUnsafe())
+		if err = addSliceIncr(v, incr); err != nil {
+			return nil, errors.Wrapf(err, doFail, op)
 		}
 		retVal = grad
 	case Scalar:
@@ -785,13 +864,8 @@ func (op sliceIncrOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal Val
 		if v, err = T.Slice(slices...); err != nil {
 			return nil, errors.Wrapf(err, sliceFail, slices)
 		}
-		switch i := incr.(type) {
-		case *F64:
-			tensor.Add(v, i.any(), tensor.UseUnsafe())
-		case *F32:
-			tensor.Add(v, i.any(), tensor.UseUnsafe())
-		case *tensor.Dense:
-			tensor.Add(v, i, tensor.UseUnsafe())
+		if err = addSliceIncr(v, incr); err != nil {
+			return nil, errors.Wrapf(err, doFail, op)
 		}
 		retVal = T
 	case Scalar:
@@ -818,15 +892,7 @@ func (op sliceIncrOp) WriteHash(h hash.Hash) {
 		return
 	}
 
-	if err := binary.Write(h, binary.LittleEndian, byte(op.Start())); err != nil {
-		panic(err)
-	}
-	if err := binary.Write(h, binary.LittleEndian, byte(op.End())); err != nil {
-		panic(err)
-	}
-	if err := binary.Write(h, binary.LittleEndian, byte(op.Step())); err != nil {
-		panic(err)
-	}
+	fmt.Fprintf(h, "[%d:%d:%d]", op.Start(), op.End(), op.Step())
 }
 
 func (op sliceIncrOp) Hashcode() uint32 { return simpleHash(op) }
@@ -861,7 +927,8 @@ type transposeOp struct {
 func (op transposeOp) Arity() int { return 1 }
 
 // transposing a tensor has type
-// 		transpose :: Tensor a → Tensor a
+//
+//	transpose :: Tensor a → Tensor a
 func (op transposeOp) Type() hm.Type {
 	a := hm.TypeVariable('a')
 	tt := makeTensorType(op.d, a)
@@ -940,22 +1007,146 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 
 	t := inputs[0].(tensor.Tensor)
 
+	if d, ok := t.(*tensor.Dense); ok && op.OwnsResult() &&
+		(d.Dtype() == Float32 || d.Dtype() == Float64) &&
+		!d.RequiresIterator() && d.DataOrder().IsRowMajor() && d.DataOrder().IsContiguous() {
+		var shp tensor.Shape
+		if shp, err = op.InferShape(d.Shape()); err != nil {
+			return nil, err
+		}
+		out := tensor.New(tensor.Of(d.Dtype()), tensor.WithShape(shp...), tensor.WithEngine(d.Engine()))
+		if op.direct(out, d) {
+			return out, nil
+		}
+	}
+
 	throwaway := tensor.BorrowInts(len(op.pattern))
 	copy(throwaway, op.pattern)
 	// return tensor.T(t, throwaway...)
 
 	return tensor.Transpose(t, throwaway...)
+}
 
-	// DEPRECATED
-	// the reason for this is because the .T() method of a Tensor
-	// will use the axes in the .transposedWith field
-	// Later when .UT() is called, the .transposedWith field is recycled into the pool
-	// throwaway := tensor.BorrowInts(len(op.pattern))
-	// copy(throwaway, op.pattern)
+func (op transposeOp) OwnsResult() bool {
+	pat := op.pattern
+	if len(pat) != 4 {
+		return false
+	}
+	return (pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1) ||
+		(pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2)
+}
 
-	// t.T(throwaway...)
-	// ret := t.Materialize()
-	// t.UT()
+func (op transposeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return nil, err
+	}
+	src, ok1 := inputs[0].(*tensor.Dense)
+	dst, ok2 := prealloc.(*tensor.Dense)
+	if ok1 && ok2 && op.direct(dst, src) {
+		return dst, nil
+	}
+	return op.Do(inputs...)
+}
+
+// direct transposes src into dst in one pass. It returns false if it can't, which leaves dst as it was.
+func (op transposeOp) direct(dst, src *tensor.Dense) bool {
+	if src.Dtype() != dst.Dtype() || src.Size() != dst.Size() ||
+		denseBasePtr(src) == denseBasePtr(dst) ||
+		src.RequiresIterator() || dst.RequiresIterator() ||
+		!src.DataOrder().IsRowMajor() || !src.DataOrder().IsContiguous() ||
+		!dst.DataOrder().IsRowMajor() || !dst.DataOrder().IsContiguous() {
+		return false
+	}
+	sh := src.Shape()
+	dsh := dst.Shape()
+	pat := op.pattern
+	if len(sh) != 4 || len(dsh) != 4 || len(pat) != 4 {
+		return false
+	}
+	for i, p := range pat {
+		if dsh[i] != sh[p] {
+			return false
+		}
+	}
+	switch src.Dtype() {
+	case tensor.Float32:
+		return transpose4DF32(dst.Float32s(), src.Float32s(), sh, pat)
+	case tensor.Float64:
+		return transpose4DF64(dst.Float64s(), src.Float64s(), sh, pat)
+	}
+	return false
+}
+
+func transpose4DF32(dData, sData []float32, sh tensor.Shape, pat []int) bool {
+	if pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1 {
+		n, c, h, w := sh[0], sh[1], sh[2], sh[3]
+		hw := h * w
+		parallelFor(n*hw, grainOf(max(1, c/4)), func(from, to int) {
+			for idx := from; idx < to; idx++ {
+				bi := idx / hw
+				p := idx % hw
+				baseS := bi*c*hw + p
+				dRow := dData[idx*c : (idx+1)*c]
+				for ch := 0; ch < c; ch++ {
+					dRow[ch] = sData[baseS+ch*hw]
+				}
+			}
+		})
+		return true
+	}
+	if pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2 {
+		n, h, w, c := sh[0], sh[1], sh[2], sh[3]
+		hw := h * w
+		parallelFor(n*c, grainOf(max(1, hw/4)), func(from, to int) {
+			for idx := from; idx < to; idx++ {
+				bi := idx / c
+				ch := idx % c
+				baseS := bi*hw*c + ch
+				dRow := dData[idx*hw : (idx+1)*hw]
+				for p := 0; p < hw; p++ {
+					dRow[p] = sData[baseS+p*c]
+				}
+			}
+		})
+		return true
+	}
+	return false
+}
+
+func transpose4DF64(dData, sData []float64, sh tensor.Shape, pat []int) bool {
+	if pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1 {
+		n, c, h, w := sh[0], sh[1], sh[2], sh[3]
+		hw := h * w
+		parallelFor(n*hw, grainOf(max(1, c/4)), func(from, to int) {
+			for idx := from; idx < to; idx++ {
+				bi := idx / hw
+				p := idx % hw
+				baseS := bi*c*hw + p
+				dRow := dData[idx*c : (idx+1)*c]
+				for ch := 0; ch < c; ch++ {
+					dRow[ch] = sData[baseS+ch*hw]
+				}
+			}
+		})
+		return true
+	}
+	if pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2 {
+		n, h, w, c := sh[0], sh[1], sh[2], sh[3]
+		hw := h * w
+		parallelFor(n*c, grainOf(max(1, hw/4)), func(from, to int) {
+			for idx := from; idx < to; idx++ {
+				bi := idx / c
+				ch := idx % c
+				baseS := bi*hw*c + ch
+				dRow := dData[idx*hw : (idx+1)*hw]
+				for p := 0; p < hw; p++ {
+					dRow[p] = sData[baseS+p*c]
+				}
+			}
+		})
+		return true
+	}
+	return false
 }
 
 func (op transposeOp) ReturnsPtr() bool     { return false }
@@ -995,7 +1186,8 @@ type concatOp struct {
 func (op concatOp) Arity() int { return -1 }
 
 // concat only works for Tensor types
-//		concat :: Tensor a → Tensor a → ... → Tensor a
+//
+//	concat :: Tensor a → Tensor a → ... → Tensor a
 func (op concatOp) Type() hm.Type {
 	tt := makeTensorType(op.d, hm.TypeVariable('a'))
 	fnt := make([]hm.Type, op.children+1)

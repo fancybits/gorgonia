@@ -214,3 +214,106 @@ func Test_tapeMachineRegisterReuse(t *testing.T) {
 	resultPtr := reflect.ValueOf(result.Value().Data()).Pointer()
 	c.NotEqual(squaredPtr, resultPtr, "squared and result should not share the same backing memory")
 }
+
+// The result of a reshape shares its memory with the input. If a later operation is allowed to overwrite that
+// result, it overwrites the input too, and every following run computes something else.
+func Test_tapeMachineReshapeKeepsInput(t *testing.T) {
+	reshape := func(n *Node) *Node { return Must(Reshape(n, tensor.Shape{3, 2})) }
+
+	testCases := []struct {
+		desc     string
+		f        func(x, c *Node) *Node
+		expected float64
+	}{
+		{"sub", func(x, c *Node) *Node { return Must(Sub(reshape(x), c)) }, 15},
+		{"square", func(x, c *Node) *Node { return Must(Square(reshape(x))) }, 91},
+		{"used twice", func(x, c *Node) *Node {
+			r := reshape(x)
+			return Must(Add(r, Must(Square(r))))
+		}, 112},
+	}
+
+	for _, tC := range testCases {
+		for _, withGrad := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v, gradient: %t", tC.desc, withGrad), func(t *testing.T) {
+				req := require.New(t)
+
+				g := NewGraph()
+				xVal := tensor.New(tensor.WithShape(2, 3), tensor.WithBacking([]float64{1, 2, 3, 4, 5, 6}))
+				x := NewMatrix(g, Float64, WithShape(2, 3), WithValue(xVal), WithName("x"))
+				c := NewMatrix(g, Float64, WithShape(3, 2), WithInit(Ones()), WithName("c"))
+				cost := Must(Sum(tC.f(x, c)))
+				if withGrad {
+					_, err := Grad(cost, x)
+					req.NoError(err)
+				}
+
+				vm := NewTapeMachine(g)
+				defer vm.Close()
+				for i := 0; i < 3; i++ {
+					req.NoError(vm.RunAll())
+					req.Equal(tC.expected, cost.Value().Data(), "cost of run %d", i)
+					req.Equal([]float64{1, 2, 3, 4, 5, 6}, x.Value().Data(), "x after run %d", i)
+					vm.Reset()
+				}
+			})
+		}
+	}
+}
+
+type panickingOp struct{ elemUnaryOp }
+
+func (op panickingOp) Do(...Value) (Value, error) { panic("from an op") }
+
+// Without external devices, a program runs on the goroutine that calls RunAll,
+// so the caller can recover from a panic in an op.
+func Test_tapeMachineRecoverFromPanic(t *testing.T) {
+	if CUDA {
+		t.Skip("CUDA builds run instructions on a separate goroutine")
+	}
+	g := NewGraph()
+	x := NewVector(g, Float64, WithShape(2), WithValue(tensor.New(tensor.WithBacking([]float64{1, 2}))))
+	Must(ApplyOp(panickingOp{newElemUnaryOp(squareOpType, x)}, x))
+
+	m := NewTapeMachine(g)
+	defer m.Close()
+	require.PanicsWithValue(t, "from an op", func() { m.RunAll() })
+}
+
+func Test_tapeMachineClosureQueueCleared(t *testing.T) {
+	g := NewGraph()
+	x := NewScalar(g, Float64, WithName("x"), WithValue(3.0))
+	y := NewScalar(g, Float64, WithName("y"), WithValue(4.0))
+	// z = x * y; dz/dx = y (an input node, which emits an Iop gradient queued into closureQueue)
+	z := Must(Mul(x, y))
+	_, err := Grad(z, x, y)
+	require.NoError(t, err)
+
+	m := NewTapeMachine(g, BindDualValues(x, y))
+	defer m.Close()
+	for i := 0; i < 2; i++ {
+		require.NoError(t, m.RunAll())
+		xg, err := x.Grad()
+		require.NoError(t, err)
+		require.Equal(t, 4.0, xg.Data())
+		require.NoError(t, x.boundTo.(*dualValue).SetDeriv(NewF64(0)))
+		require.NoError(t, y.boundTo.(*dualValue).SetDeriv(NewF64(0)))
+		m.Reset()
+	}
+}
+
+func BenchmarkTapeMachineSmallGraph(b *testing.B) {
+	g := NewGraph()
+	x := NewVector(g, Float64, WithShape(4), WithValue(tensor.New(tensor.WithBacking([]float64{1, 2, 3, 4}))))
+	Must(Add(Must(Square(x)), x))
+
+	m := NewTapeMachine(g)
+	defer m.Close()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := m.RunAll(); err != nil {
+			b.Fatal(err)
+		}
+		m.Reset()
+	}
+}

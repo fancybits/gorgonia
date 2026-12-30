@@ -37,17 +37,10 @@ func (o scalarBinOp) binOpType() ʘBinaryOperatorType { return o.ʘBinaryOperato
 func (o scalarBinOp) isArith() bool                  { return o.ʘBinaryOperatorType.isArith() }
 func (o scalarBinOp) String() string                 { return o.ʘBinaryOperatorType.String() }
 
-// denseToScalar normalizes a 0-d (scalar-shaped) *tensor.Dense into its
-// corresponding boxed Scalar value (e.g. *F64, *F32, *I, ...). Callers such
-// as scalarBinOp.Do expect boxed scalar values, but some code paths
-// legitimately produce 0-d *tensor.Dense values that are scalar by shape
-// and by static type, without being boxed. It returns false if v is not a
-// *tensor.Dense, is not scalar-shaped, or is a dtype scalarBinOp.Do doesn't
-// handle - in which case the caller's existing "Unhandled Scalar Type"
-// path should still fire, rather than panicking via anyToScalar's default
-// arm (anyToScalar panics on unhandled types; it is intentionally not
-// used here). The dtypes below are exactly the ones scalarBinOp.Do's type
-// switch handles.
+// denseToScalar returns the boxed Scalar (*F64, *I32, ...) for a *tensor.Dense
+// without dimensions, which is what NodeFromAny leaves in a node made from one.
+// It returns false for any other value, and for a dtype that scalarBinOp.Do
+// doesn't handle, so that Do reports that as an error.
 func denseToScalar(v Value) (Scalar, bool) {
 	d, ok := v.(*tensor.Dense)
 	if !ok || !d.IsScalar() {
@@ -182,7 +175,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewI(a.any() * b.any())
 		case divOpType:
-			r = NewI(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewI(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -218,7 +215,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewI32(a.any() * b.any())
 		case divOpType:
-			r = NewI32(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewI32(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -254,7 +255,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewI64(a.any() * b.any())
 		case divOpType:
-			r = NewI64(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewI64(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -290,7 +295,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewU8(a.any() * b.any())
 		case divOpType:
-			r = NewU8(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewU8(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -337,11 +346,7 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 
 	retVal, _ = anyToScalar(r)
 
-	// If either input arrived as a 0-d *tensor.Dense, keep Dense values
-	// Dense: re-box the boxed Scalar result as a 0-d *tensor.Dense so
-	// callers that fed in Dense values get Dense values back out. Pure
-	// gorgonia callers (both inputs already boxed Scalars) are unaffected -
-	// they keep getting a boxed Scalar out, exactly as before.
+	// Dense in, Dense out. Boxed scalars still give a boxed result.
 	if wasDense {
 		if sc, ok := retVal.(Scalar); ok {
 			retVal = tensor.New(tensor.FromScalar(sc.Data()))

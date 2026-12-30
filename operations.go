@@ -17,7 +17,7 @@ func binOpNode(op BinaryOp, a, b *Node) (retVal *Node, err error) {
 	enterLogScope()
 	defer leaveLogScope()
 	// maybe make stabilization a build tag?
-	if stabilization {
+	if stabilization && !a.isEager() && !b.isEager() {
 		enterLogScope()
 		if ebo, ok := op.(elemBinOp); ok {
 			ot := ebo.binOpType()
@@ -132,15 +132,14 @@ func Auto(op func(a, b *Node, leftPattern, rightPattern []byte) (*Node, error), 
 /* UNARY STUFF */
 
 func unaryOpNode(op Op, a *Node) (retVal *Node, err error) {
-	// The VM runs ops on its own goroutine, where a missing kernel would be a
-	// panic the caller cannot recover from.
+	// Otherwise a missing kernel would only show up as a panic in the VM.
 	if u, ok := op.(elemUnaryOp); ok && !u.supported() {
 		return nil, errors.Errorf("unary operation is not supported for an operand of type %v", a.t)
 	}
 	stabLogf("Creating node for %v, a: %p %v", op, a, a)
 	enterLogScope()
 	defer leaveLogScope()
-	if stabilization {
+	if stabilization && !a.isEager() {
 
 		// do optimization/stabilization
 		// TODO: maybe recursively stabilize?

@@ -110,10 +110,44 @@ You might note that it's a little more verbose than other packages of similar na
 
 The author would like to contend that this is a Good Thing - to shift one's thinking to machine-based thinking. It helps a lot in figuring out where things might go wrong.
 
-Additionally, there is no support for branching - that is to say, there are no conditionals (if/else) or loops. The aim is not to build a Turing-complete computer.
+Additionally, there is no support for branching within a graph that is run this way - that is to say, there are no conditionals (if/else) or loops. The aim is not to build a Turing-complete computer. If you need those, use the define-by-run mode below.
+
+### Define-by-run (PyTorch style)
+
+With an `EagerMachine`, operations are executed as soon as they're applied. There is no separate compile or run step, values can be inspected at any time, and regular Go control flow can depend on them:
+
+```Go
+m := NewEagerMachine()
+g := m.Graph()
+
+w := NewScalar(g, Float64, WithValue(3.0), RequiresGrad())
+y := Must(Square(w))
+fmt.Println(y.Value()) // 9 - it's already computed
+
+if y.Value().Data().(float64) > 5 {
+	y = Must(Mul(y, w))
+}
+
+if err := m.Backward(y); err != nil { // d(w³)/dw
+	log.Fatal(err)
+}
+fmt.Println(w.Grad()) // 27 <nil>
+```
+
+Gradients accumulate until they're cleared by a `Solver` or by `m.ZeroGrad`. Use `m.NoGrad` for inference, and `Grad` for gradients that can be differentiated again. The `EagerMachine` runs on the CPU only, and doesn't perform the whole-graph optimizations of the `TapeMachine`.
 
 ---
 More examples are present in the `example` subfolder of the project, and step-by-step tutorials are present on the [main website](https://gorgonia.org/tutorials/)
+
+## Using less memory ##
+
+By default, the result of every node remains available after running a graph. If you don't need all of them, pass `WithMemoryReuse()` to `NewTapeMachine`. Intermediate results are then let go of as soon as they aren't needed any more, and their memory is reused:
+
+```go
+machine := NewTapeMachine(g, BindDualValues(weights...), WithMemoryReuse(prediction))
+```
+
+Inputs, scalars such as the cost, final results and the gradients of the inputs are always kept. For any other node, `Value()` returns `nil`, unless you pass the node to `WithMemoryReuse`, like `prediction` above.
 
 ## Using CUDA ##
 
@@ -135,9 +169,7 @@ Gorgonia's API is as of right now, not considered stable. It will be stable from
 
 ## Go Version Support ##
 
-Gorgonia supports 2 versions below the Master branch of Go. This means Gorgonia will support the current released version of Go, and up to 4 previous versions - providing something doesn't break. Where possible a shim will be provided (for things like new `sort` APIs or `math/bits` which came out in Go 1.9).
-
-The current version of Go is 1.13.1. The earliest version Gorgonia supports is Go 1.11.x but Gonum supports only 1.12+. Therefore, the minimum Go version to run the master branch is Go > 1.12.
+Gorgonia requires Go 1.25 or later. It is tested on Go 1.25 and on the latest Go release.
 
 ## Hardware and OS supported ##
 

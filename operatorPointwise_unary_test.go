@@ -97,7 +97,8 @@ func unaryOpTest(t *testing.T, dt tensor.Dtype, shape tensor.Shape, fn func(*Nod
 func unaryOpDiffTest(op ʘUnaryOperatorType) (xRandVal float64, x, y, xT, yT *Node, err error) {
 	_, x, y = simpleUnaryEqn()
 
-	xRandVal = rand.ExpFloat64()
+	// sigmoid is rounded to exactly 1 above 19, and its derivative to 0
+	xRandVal = math.Min(rand.ExpFloat64(), 19)
 	fn := *(sf64UnaryOperators[op])
 	diff := ʘUnaryOpDiffFns[op]
 
@@ -450,13 +451,16 @@ func TestSigmoidDiff(t *testing.T) {
 
 	correct := math.Exp(-v) / ((1 + math.Exp(-v)) * (1 + math.Exp(-v)))
 	xG := x.boundTo.(*dualValue).d
-	assert.True(dawson.CloseF64(correct, extractF64(xG)))
+	// The derivative is computed as y*(1-y), which loses relative precision as y
+	// approaches 1. x is random, so compare the absolute error.
+	const delta = 1e-15
+	assert.InDelta(correct, extractF64(xG), delta)
 
 	// Tensor edition
 	xdvd := xT.boundTo.(*dualValue).d
 	negCorrect := math.Exp(v) / ((1 + math.Exp(v)) * (1 + math.Exp(v)))
 	corrects := []float64{negCorrect, correct}
-	assert.True(floatsEqual64(corrects, extractF64s(xdvd)))
+	assert.InDeltaSlice(corrects, extractF64s(xdvd), delta)
 }
 
 func TestLog1pDiff(t *testing.T) {
@@ -610,28 +614,50 @@ func TestSoftplus(t *testing.T) {
 	assert.True(floatsEqual32(correctDF32s, aG.Data().([]float32)))
 }
 
-func TestSign_integers(t *testing.T) {
-	for _, tc := range []struct{ in, want interface{} }{
-		{[]int64{-7, 0, 9}, []int64{-1, 0, 1}},
-		{[]int32{-7, 0, 9}, []int32{-1, 0, 1}},
+func TestUnaryOp_integers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fn       func(*Node) (*Node, error)
+		in, want interface{}
+	}{
+		{"neg int64", Neg, []int64{-7, 0, 9}, []int64{7, 0, -9}},
+		{"neg int32", Neg, []int32{-7, 0, 9}, []int32{7, 0, -9}},
+		{"abs int64", Abs, []int64{-7, 0, 9}, []int64{7, 0, 9}},
+		{"abs int32", Abs, []int32{-7, 0, 9}, []int32{7, 0, 9}},
+		{"sign int64", Sign, []int64{-7, 0, 9}, []int64{-1, 0, 1}},
+		{"sign int32", Sign, []int32{-7, 0, 9}, []int32{-1, 0, 1}},
+		{"neg int64 scalar", Neg, int64(-7), int64(7)},
+		{"neg int32 scalar", Neg, int32(-7), int32(7)},
+		{"abs int64 scalar", Abs, int64(-7), int64(7)},
+		{"abs int32 scalar", Abs, int32(-7), int32(7)},
+		{"sign int64 scalar", Sign, int64(-7), int64(-1)},
+		{"sign int32 scalar", Sign, int32(-7), int32(-1)},
 	} {
-		g := NewGraph()
-		x := NodeFromAny(g, tensor.New(tensor.WithShape(3), tensor.WithBacking(tc.in)))
-		y, err := Sign(x)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m := NewTapeMachine(g)
-		if err := m.RunAll(); err != nil {
-			t.Fatal(err)
-		}
-		assert.Equal(t, tc.want, y.Value().Data())
-		m.Close()
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewGraph()
+			var x *Node
+			switch in := tc.in.(type) {
+			case int64, int32:
+				x = NodeFromAny(g, in)
+			default:
+				x = NodeFromAny(g, tensor.New(tensor.WithShape(3), tensor.WithBacking(in)))
+			}
+			y, err := tc.fn(x)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := NewTapeMachine(g)
+			defer m.Close()
+			if err := m.RunAll(); err != nil {
+				t.Fatal(err)
+			}
+			assert.Equal(t, tc.want, y.Value().Data())
+		})
 	}
 }
 
-// There is no kernel for these, which has to surface when the graph is built:
-// in the VM it would be a panic on a goroutine the caller does not own.
+// There is no kernel for these, which has to surface when the graph is built
+// rather than as a panic in the VM.
 func TestUnaryOp_unsupportedDtype(t *testing.T) {
 	ints := NodeFromAny(NewGraph(), tensor.New(tensor.WithShape(2), tensor.WithBacking([]int64{1, 2})))
 	_, err := Sqrt(ints)
